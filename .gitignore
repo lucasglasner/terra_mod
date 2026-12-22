@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Auxiliares que generan QGIS y GDAL
+*.aux.xml
+*.ovr
+*.qgz~
+*.qgs~
+
+# Documentación compilada
+help/build/
+
+# Trabajo local: respaldos e instalaciones de prueba
+tmp/
+
+# Editor y sistema
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
