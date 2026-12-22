@@ -72,6 +72,7 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
     FILL_SLOPE_LEFT = 'FILL_SLOPE_LEFT'
     FILL_SLOPE_RIGHT = 'FILL_SLOPE_RIGHT'
     PROFILE_TABLE = 'PROFILE_TABLE'
+    FLAT_ENDS = 'FLAT_ENDS'
     PATCH_ONLY = 'PATCH_ONLY'
     OUTPUT_RASTER = 'OUTPUT_RASTER'
 
@@ -117,6 +118,10 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
             'start toward the line end).  Cut slopes apply where the '
             'terrain is above the grade (excavation); fill slopes apply '
             'where the terrain is below the grade (embankment).\n\n'
+            'By default the cross-section also wraps around both ends of the '
+            'line.  Enable "Stop at the line ends" to finish it exactly '
+            'there with a vertical face, for example to join another '
+            'structure.\n\n'
             'The output is a patch raster covering only the modified AOI, '
             'or a full modified DEM depending on the Export patch only flag.'
         )
@@ -191,6 +196,13 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterBoolean(
+                self.FLAT_ENDS,
+                self.tr('Stop at the line ends (no slopes beyond them)'),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
                 self.PATCH_ONLY,
                 self.tr('Export patch raster only (skip full DEM copy)'),
                 defaultValue=False,
@@ -216,6 +228,9 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
             profile_dist, profile_elev, \
             patch_only, output_path = \
             self._read_inputs(parameters, context, feedback)
+
+        flat_ends = self.parameterAsBoolean(
+            parameters, self.FLAT_ENDS, context)
 
         # ── Step 2: open DEM ────────────────────────────────────────── #
         dem_meta = self._open_dem(dem_layer.source(), feedback)
@@ -257,7 +272,7 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
                 line_width,
                 cut_slope_left, cut_slope_right,
                 fill_slope_left, fill_slope_right,
-                dem_meta['nodata'], feedback)
+                dem_meta['nodata'], feedback, flat_ends)
 
         z_new, aoi_xoff, aoi_yoff, aoi_gt = grow_aoi(
             dem_meta, bbox, buffer_m, compute, feedback)
@@ -450,7 +465,7 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
                         line_width,
                         cut_slope_left, cut_slope_right,
                         fill_slope_left, fill_slope_right,
-                        nodata, feedback):
+                        nodata, feedback, flat_ends=False):
         """
         For every AOI pixel:
           1. Find nearest point on the polyline → perpendicular distance,
@@ -494,7 +509,8 @@ class CutFillAlongLineAlgorithm(QgsProcessingAlgorithm):
         max_reach *= 1.10   # safety margin
 
         min_perp, min_station, min_side = nearest_on_segments(
-            segments, stations, aoi_gt, (ny, nx), max_reach, feedback)
+            segments, stations, aoi_gt, (ny, nx), max_reach, feedback,
+            flat_ends)
 
         # Interpolate grade elevation from the profile table.
         z_grade = np.interp(min_station, profile_dist, profile_elev)

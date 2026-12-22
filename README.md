@@ -10,7 +10,7 @@ iterative design without full-raster rewrites.
 
 Author: Lucas Glasner <lgvivanco96@gmail.com>
 License: See LICENSE
-QGIS minimum version: 3.0
+QGIS minimum version: 3.30 (tested on 3.44)
 Dependencies: GDAL (with Python bindings), NumPy
 
 
@@ -67,14 +67,16 @@ General
 
   - Terrain Visualization
       Adds styled copies of a DEM layer (color, hillshade and contours)
-      without writing new files.
+      without writing new files.  The color ramp, the hillshade transparency
+      and the contour intervals can be chosen.
 
 
 Notes on results
 ----------------
 - Slopes are extended until they meet the terrain.  A warning is shown when
   they reach the edge of the DEM, because volumes are incomplete there.
-- Cross-sections also wrap around both ends of a line.
+- Cross-sections also wrap around both ends of a line, unless "Stop at the
+  line ends" is enabled.
 - Only the first feature of a line layer is used.  Gaps between separated
   parts are not modified and do not count as distance along the line.
 - Integer DEMs produce a Float32 output, so design decimals are kept.

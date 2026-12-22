@@ -58,6 +58,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
     CUT_SLOPE_LEFT = 'CUT_SLOPE_LEFT'
     CUT_SLOPE_RIGHT = 'CUT_SLOPE_RIGHT'
     LONGITUDINAL_SLOPE = 'LONGITUDINAL_SLOPE'
+    FLAT_ENDS = 'FLAT_ENDS'
     PATCH_ONLY = 'PATCH_ONLY'
     OUTPUT_RASTER = 'OUTPUT_RASTER'
 
@@ -95,6 +96,10 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
             'Left and right are defined looking downstream (from the line '
             'start toward the line end).\n\n'
             'Longitudinal slope is dimensionless (e.g. 0.005 = 0.5 %).\n\n'
+            'By default the cross-section also wraps around both ends of the '
+            'line.  Enable "Stop at the line ends" to finish it exactly '
+            'there with a vertical face, for example to join another '
+            'structure.\n\n'
             'The output is a patch raster covering only the modified AOI, '
             'or a full modified DEM depending on the Export patch only flag.'
         )
@@ -151,6 +156,13 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterBoolean(
+                self.FLAT_ENDS,
+                self.tr('Stop at the line ends (no slopes beyond them)'),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
                 self.PATCH_ONLY,
                 self.tr('Export patch raster only (skip full DEM copy)'),
                 defaultValue=False,
@@ -173,6 +185,9 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         dem_layer, line_source, bottom_width, cut_slope_left, \
             cut_slope_right, longitudinal_slope, patch_only, output_path = \
             self._read_inputs(parameters, context, feedback)
+
+        flat_ends = self.parameterAsBoolean(
+            parameters, self.FLAT_ENDS, context)
 
         # ── Step 2: open DEM ────────────────────────────────────────── #
         dem_meta = self._open_dem(dem_layer.source(), feedback)
@@ -207,7 +222,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
                 segments, stations,
                 start_elev, longitudinal_slope,
                 bottom_width, cut_slope_left, cut_slope_right,
-                dem_meta['nodata'], feedback)
+                dem_meta['nodata'], feedback, flat_ends)
 
         z_new, aoi_xoff, aoi_yoff, aoi_gt = grow_aoi(
             dem_meta, bbox, buffer_m, compute, feedback)
@@ -388,7 +403,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
                        segments, stations,
                        start_elev, longitudinal_slope,
                        bottom_width, cut_slope_left, cut_slope_right,
-                       nodata, feedback):
+                       nodata, feedback, flat_ends=False):
         """
         For every AOI pixel:
           1. Find nearest point on the polyline → perpendicular distance,
@@ -425,7 +440,8 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         max_reach *= 1.10   # safety margin
 
         min_perp, min_station, min_side = nearest_on_segments(
-            segments, stations, aoi_gt, (ny, nx), max_reach, feedback)
+            segments, stations, aoi_gt, (ny, nx), max_reach, feedback,
+            flat_ends)
 
         # Compute channel surface elevation at every pixel
         z_bottom = start_elev - min_station * longitudinal_slope  # bed elev

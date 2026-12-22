@@ -70,13 +70,34 @@ def build_segments(parts):
     for vertices in parts:
         for (x0, y0), (x1, y1) in zip(vertices[:-1], vertices[1:]):
             length = math.hypot(x1 - x0, y1 - y0)
+            if length == 0.0:
+                continue
             segments.append((x0, y0, x1, y1, length))
             stations.append(stations[-1] + length)
     return segments, stations
 
 
+def _free_ends(segments):
+    """
+    Returns two lists telling, for each segment, whether its start and its end
+    are free ends of a part.  Closed parts have none.
+    """
+    n = len(segments)
+    starts = [i == 0 or segments[i - 1][2:4] != segments[i][:2]
+              for i in range(n)]
+    ends = [i == n - 1 or starts[i + 1] for i in range(n)]
+
+    first = 0
+    for i in range(n):
+        if starts[i]:
+            first = i
+        if ends[i] and segments[first][:2] == segments[i][2:4]:
+            starts[first] = ends[i] = False
+    return starts, ends
+
+
 def nearest_on_segments(segments, stations, aoi_gt, shape, max_reach,
-                        feedback):
+                        feedback, flat_ends=False):
     """
     For every pixel centre, finds the nearest point on the segments.
 
@@ -84,6 +105,9 @@ def nearest_on_segments(segments, stations, aoi_gt, shape, max_reach,
     (> 0 left, < 0 right, looking from start to end).  Pixels farther than
     max_reach from every segment may keep an infinite distance: each segment
     only visits the pixels it can reach (see SPEC.md, spatial culling).
+
+    With flat_ends, pixels beyond the free ends of the line are also left at
+    an infinite distance, so the design stops there instead of wrapping around.
     """
     ny, nx = shape
     px_x = aoi_gt[0] + (np.arange(nx, dtype=np.float64) + 0.5) * aoi_gt[1]
@@ -98,13 +122,13 @@ def nearest_on_segments(segments, stations, aoi_gt, shape, max_reach,
     min_dist = np.full(shape, np.inf, dtype=np.float64)
     min_station = np.zeros(shape, dtype=np.float64)
     min_side = np.zeros(shape, dtype=np.float64)
+    if flat_ends:
+        starts, ends = _free_ends(segments)
+        beyond = np.zeros(shape, dtype=bool)
 
     for i, (x0, y0, x1, y1, length) in enumerate(segments):
         if feedback.isCanceled():
             break
-        if length == 0.0:
-            continue
-
         c0 = int(np.searchsorted(px_x, min(x0, x1) - max_reach, 'left'))
         c1 = int(np.searchsorted(px_x, max(x0, x1) + max_reach, 'right'))
         r0 = int(np.searchsorted(px_y_neg, -max(y0, y1) - max_reach, 'left'))
@@ -118,8 +142,8 @@ def nearest_on_segments(segments, stations, aoi_gt, shape, max_reach,
         dy = y1 - y0
 
         # Projection of each pixel onto the segment, limited to its ends
-        t = np.clip(((sx - x0) * dx + (sy - y0) * dy) / (length * length),
-                    0.0, 1.0)
+        t_line = ((sx - x0) * dx + (sy - y0) * dy) / (length * length)
+        t = np.clip(t_line, 0.0, 1.0)
         dist = np.sqrt((sx - (x0 + t * dx)) ** 2 + (sy - (y0 + t * dy)) ** 2)
         side = dx * (sy - y0) - dy * (sx - x0)
 
@@ -128,7 +152,13 @@ def nearest_on_segments(segments, stations, aoi_gt, shape, max_reach,
         min_dist[window][closer] = dist[closer]
         min_station[window][closer] = (stations[i] + t * length)[closer]
         min_side[window][closer] = side[closer]
+        if flat_ends:
+            outside = ((starts[i] & (t_line < 0.0))
+                       | (ends[i] & (t_line > 1.0)))
+            beyond[window][closer] = outside[closer]
 
         feedback.setProgress(int(50 * (i + 1) / n_segs))
 
+    if flat_ends:
+        min_dist[beyond] = np.inf
     return min_dist, min_station, min_side

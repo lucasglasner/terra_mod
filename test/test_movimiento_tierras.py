@@ -16,7 +16,8 @@ import numpy as np
 from osgeo import gdal, osr
 from qgis.core import (
     QgsApplication, QgsFeature, QgsGeometry, QgsProcessingContext,
-    QgsProcessingFeedback, QgsProcessingUtils, QgsProject, QgsVectorLayer,
+    QgsProcessingFeedback, QgsProcessingUtils, QgsProject, QgsStyle,
+    QgsVectorLayer,
 )
 
 gdal.UseExceptions()
@@ -315,6 +316,113 @@ class LineasMultiparte(Base):
         z = self.canal(plano(), eje=self.linea((50, 120), (120, 250)))
         self.comparar(z, self.canal(plano()))
         self.assertEqual(self.fb.avisos, [])
+
+
+class ExtremosRectos(Base):
+
+    HERRAMIENTAS = {
+        'channel': dict(
+            BOTTOM_WIDTH=4, CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+            PROFILE_TABLE=[0, 95, 200, 95]),
+        'channel_slope': dict(
+            BOTTOM_WIDTH=4, CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+            LONGITUDINAL_SLOPE=0.02),
+        'fill_high_ground': dict(
+            CREST_WIDTH=4, FILL_SLOPE_LEFT=2, FILL_SLOPE_RIGHT=2,
+            PROFILE_TABLE=[0, 105, 200, 105]),
+        'cut_fill_along_line': dict(
+            LINE_WIDTH=4, CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+            FILL_SLOPE_LEFT=2, FILL_SLOPE_RIGHT=2,
+            PROFILE_TABLE=[0, 95, 200, 105]),
+    }
+
+    def par(self, nombre, eje):
+        """Resultado con extremos redondeados y con extremos rectos."""
+        k = dict(self.HERRAMIENTAS[nombre], INPUT_DEM=self.dem(plano()),
+                 INPUT_LINE=self.capa(eje))
+        return (self.raster(nombre, salida='redondo', **k),
+                self.raster(nombre, salida='recto', FLAT_ENDS=True, **k))
+
+    def test_solo_cambia_fuera_de_los_extremos(self):
+        for nombre in self.HERRAMIENTAS:
+            with self.subTest(herramienta=nombre):
+                redondo, recto = self.par(nombre, EJE)
+                self.comparar(recto[:, 50:250], redondo[:, 50:250])
+                self.comparar(recto[:, :50], 100)
+                self.comparar(recto[:, 250:], 100)
+                self.assertGreater(np.abs(redondo[:, 250:] - 100).max(), 1)
+
+    def test_vertices_intermedios_y_lineas_cerradas(self):
+        a, b, c = punto(100, 50), punto(200, 50), punto(200, 150)
+        redondo, recto = self.par(
+            'channel', 'LINESTRING({}, {}, {})'.format(a, b, c))
+        # La esquina exterior del quiebre se mantiene
+        self.assertLess(recto[47, 202], 100)
+        self.comparar(recto[:150, 100:], redondo[:150, 100:])
+        self.comparar(recto[150:, 180:], 100)
+        redondo, recto = self.par(
+            'channel', 'LINESTRING({0}, {1}, {2}, {0})'.format(a, b, c))
+        self.comparar(recto, redondo)
+
+
+class CapasDelProyecto(Base):
+
+    def test_corren_en_el_hilo_principal(self):
+        # Agregan capas al proyecto: en otro hilo pueden cerrar QGIS
+        registro = QgsApplication.processingRegistry()
+        for nombre in ('terrain_visualization', 'load_toy_data'):
+            alg = registro.algorithmById(PROVEEDOR.id() + ':' + nombre)
+            self.assertTrue(alg.flags() & alg.FlagNoThreading, nombre)
+
+    def visualizar(self, **parametros):
+        """Devuelve las capas creadas, por tipo."""
+        QgsProject.instance().removeAllMapLayers()
+        r = self.algoritmo(
+            'terrain_visualization',
+            INPUT_DEM=self.dem(por_filas(100 + D_EJE)), **parametros)
+        self.assertEqual(r['OUTPUT_COUNT'], 3)
+        capas = {c.name().split()[-1]: c
+                 for c in QgsProject.instance().mapLayers().values()}
+        self.assertEqual(set(capas), {'Color', 'Hillshade', 'Contours'})
+        self.assertTrue(all(c.isValid() for c in capas.values()))
+        return capas
+
+    def colores(self, capa):
+        funcion = capa.renderer().shader().rasterShaderFunction()
+        return [i.color.name() for i in funcion.colorRampItemList()]
+
+    def extremos(self, paleta):
+        rampa = QgsStyle.defaultStyle().colorRamp(paleta)
+        return [rampa.color(0).name(), rampa.color(1).name()]
+
+    def test_visualizacion_por_defecto(self):
+        capas = self.visualizar()
+        self.assertAlmostEqual(capas['Hillshade'].opacity(), 0.67)
+        curvas = capas['Contours'].renderer()
+        self.assertEqual(curvas.contourInterval(), 10)
+        self.assertEqual(curvas.contourIndexInterval(), 50)
+        c = self.colores(capas['Color'])
+        self.assertEqual([c[0], c[-1]], self.extremos('Turbo'))
+
+    def test_visualizacion_personalizada(self):
+        alg = QgsApplication.processingRegistry().algorithmById(
+            PROVEEDOR.id() + ':terrain_visualization')
+        paletas = alg.parameterDefinition('COLOR_RAMP').options()
+        self.assertEqual(paletas[:2], ['Turbo', 'Viridis'])
+        self.assertIn('Greys', paletas)
+        self.assertEqual(len(paletas), len(set(paletas)))
+        capas = self.visualizar(
+            COLOR_RAMP=paletas.index('Greys'), HILLSHADE_TRANSPARENCY=60,
+            CONTOUR_INTERVAL=2.5, INDEX_INTERVAL=10)
+        self.assertAlmostEqual(capas['Hillshade'].opacity(), 0.40)
+        curvas = capas['Contours'].renderer()
+        self.assertEqual(curvas.contourInterval(), 2.5)
+        self.assertEqual(curvas.contourIndexInterval(), 10)
+        c = self.colores(capas['Color'])
+        self.assertEqual([c[0], c[-1]], self.extremos('Greys'))
+        self.assertEqual(self.fb.avisos, [])
+        self.visualizar(CONTOUR_INTERVAL=20, INDEX_INTERVAL=50)
+        self.assertEqual(len(self.fb.avisos), 1)
 
 
 class Salida(Base):

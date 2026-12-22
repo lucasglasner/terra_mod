@@ -42,6 +42,10 @@ class LoadToyDataAlgorithm(QgsProcessingAlgorithm):
             'Loads supported raster and vector files from the selected toy dataset into the current QGIS project.'
         )
 
+    def flags(self):
+        # Adds layers to the project, which is only safe in the main thread
+        return super().flags() | QgsProcessingAlgorithm.FlagNoThreading
+
     def initAlgorithm(self, config=None):
         self.addParameter(
             QgsProcessingParameterEnum(
