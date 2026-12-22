@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
 
-import math
-import os
-import shutil
 
 import numpy as np
 
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (
-    QgsCoordinateTransform,
-    QgsFeatureRequest,
     QgsProcessingAlgorithm,
     QgsProcessingException,
     QgsProcessingParameterBoolean,
@@ -19,17 +14,20 @@ from qgis.core import (
     QgsProcessingParameterRasterDestination,
     QgsProcessingParameterRasterLayer,
     QgsProcessing,
-    QgsProject,
 )
 
 try:
-    from osgeo import gdal, ogr, osr
+    from osgeo import gdal
     gdal.UseExceptions()
 except ImportError as e:
     raise ImportError(
         'GDAL Python bindings are required for ChannelAlgorithm.') from e
 
 from .aoi import bbox_to_window, grow_aoi, read_window  # noqa: E402
+from .raster_output import write_output  # noqa: E402
+from .segments import (  # noqa: E402
+    build_segments, get_line_parts, nearest_on_segments,
+)
 
 
 class ChannelAlgorithm(QgsProcessingAlgorithm):
@@ -189,11 +187,11 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
         dem_meta = self._open_dem(dem_layer.source(), feedback)
 
         # ── Step 3: get line vertices in DEM CRS ────────────────────── #
-        vertices = self._get_line_in_dem_crs(
-            line_source, dem_layer, feedback)
+        parts = get_line_parts(line_source, dem_layer.crs(), feedback)
+        vertices = [vertex for part in parts for vertex in part]
 
         # ── Step 4: build segment array + cumulative stations ─────────── #
-        segments, stations = self._build_segments(vertices, feedback)
+        segments, stations = build_segments(parts)
         total_length = stations[-1]
         feedback.pushInfo(
             self.tr('Channel line length: {:.2f} m').format(total_length))
@@ -230,7 +228,7 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
         dem_meta['ds'] = None   # release file handle
 
         # ── Step 8: write output ─────────────────────────────────────── #
-        self._write_output(
+        write_output(
             output_path, z_new, aoi_xoff, aoi_yoff, aoi_gt,
             dem_layer.source(), dem_meta['nodata'], patch_only, feedback)
 
@@ -340,72 +338,6 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
         return meta
 
     # ------------------------------------------------------------------ #
-    # Step 3 — Extract line vertices in DEM CRS                          #
-    # ------------------------------------------------------------------ #
-
-    def _get_line_in_dem_crs(self, line_source, dem_layer, feedback):
-        """
-        Returns an ordered list of (x, y) tuples representing the
-        channel centerline vertices in the DEM CRS.
-        """
-        features = list(line_source.getFeatures(QgsFeatureRequest()))
-        if not features:
-            raise QgsProcessingException(
-                self.tr('Channel line layer contains no features.'))
-        if len(features) > 1:
-            feedback.pushInfo(
-                self.tr('Multiple features found; using only the first.'))
-
-        geom = features[0].geometry()
-
-        line_crs = line_source.sourceCrs()
-        dem_crs = dem_layer.crs()
-        if line_crs != dem_crs:
-            feedback.pushInfo(self.tr('Reprojecting line to DEM CRS...'))
-            transform = QgsCoordinateTransform(
-                line_crs, dem_crs, QgsProject.instance())
-            geom.transform(transform)
-
-        vertices = []
-        if geom.isMultipart():
-            for part in geom.asMultiPolyline():
-                for pt in part:
-                    vertices.append((pt.x(), pt.y()))
-        else:
-            for pt in geom.asPolyline():
-                vertices.append((pt.x(), pt.y()))
-
-        if len(vertices) < 2:
-            raise QgsProcessingException(
-                self.tr('Channel line must have at least two vertices.'))
-
-        feedback.pushInfo(
-            self.tr('Channel line: {} vertices').format(len(vertices)))
-
-        return vertices
-
-    # ------------------------------------------------------------------ #
-    # Step 4 — Build segment arrays and cumulative station distances       #
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _build_segments(vertices, feedback):
-        """
-        Returns:
-          segments : list of (x0, y0, x1, y1, seg_len) per segment
-          stations : cumulative distances at each vertex (len = n_vertices)
-        """
-        stations = [0.0]
-        segments = []
-        for i in range(len(vertices) - 1):
-            x0, y0 = vertices[i]
-            x1, y1 = vertices[i + 1]
-            seg_len = math.hypot(x1 - x0, y1 - y0)
-            segments.append((x0, y0, x1, y1, seg_len))
-            stations.append(stations[-1] + seg_len)
-        return segments, stations
-
-    # ------------------------------------------------------------------ #
     # Step 5 — Estimate the initial AOI buffer                           #
     # ------------------------------------------------------------------ #
 
@@ -485,13 +417,6 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
         """
         ny, nx = dem_aoi.shape
 
-        col_idx = np.arange(nx, dtype=np.float64)
-        row_idx = np.arange(ny, dtype=np.float64)
-        px_x = aoi_gt[0] + (col_idx + 0.5) * aoi_gt[1]
-        px_y = aoi_gt[3] - (row_idx + 0.5) * abs(aoi_gt[5])
-        # px_y is sorted descending (north → south)
-        px_y_neg = -px_y   # ascending, for searchsorted
-
         # ── Compute max perpendicular reach for spatial culling ───── #
         valid_terrain = dem_aoi[~nodata_mask]
         if valid_terrain.size == 0:
@@ -504,69 +429,8 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
         max_reach = max(max_reach, bottom_width)
         max_reach *= 1.10   # safety margin
 
-        n_segs = len(segments)
-        feedback.pushInfo(
-            'Computing nearest-point-on-line for {} segments '
-            '(AOI {}×{} px, max reach {:.1f} m)...'.format(
-                n_segs, nx, ny, max_reach))
-
-        min_perp = np.full((ny, nx), np.inf, dtype=np.float64)
-        min_station = np.zeros((ny, nx), dtype=np.float64)
-        min_side = np.zeros((ny, nx), dtype=np.float64)
-
-        for i, (x0, y0, x1, y1, seg_len) in enumerate(segments):
-            if feedback.isCanceled():
-                break
-            if seg_len == 0.0:
-                continue
-
-            # ── Per-segment spatial cull ─────────────────────────── #
-            seg_xmin = min(x0, x1) - max_reach
-            seg_xmax = max(x0, x1) + max_reach
-            seg_ymin = min(y0, y1) - max_reach
-            seg_ymax = max(y0, y1) + max_reach
-
-            c0 = int(np.searchsorted(px_x, seg_xmin, side='left'))
-            c1 = int(np.searchsorted(px_x, seg_xmax, side='right'))
-            r0 = int(np.searchsorted(px_y_neg, -seg_ymax, side='left'))
-            r1 = int(np.searchsorted(px_y_neg, -seg_ymin, side='right'))
-
-            if c0 >= c1 or r0 >= r1:
-                continue
-
-            # 1-D coordinate slices for this segment's subset
-            sx = px_x[c0:c1]            # (nc,)
-            sy = px_y[r0:r1]            # (nr,)
-
-            dx = x1 - x0
-            dy = y1 - y0
-
-            # Broadcast to (nr, nc) via outer operations
-            dX = sx[np.newaxis, :] - x0          # (1, nc)
-            dY = sy[:, np.newaxis] - y0          # (nr, 1)
-
-            t = (dX * dx + dY * dy) / (seg_len * seg_len)
-            t = np.clip(t, 0.0, 1.0)
-
-            cx = x0 + t * dx
-            cy = y0 + t * dy
-
-            perp = np.sqrt((sx[np.newaxis, :] - cx) ** 2
-                           + (sy[:, np.newaxis] - cy) ** 2)
-            station = stations[i] + t * seg_len
-
-            # Cross product: positive → pixel is LEFT of flow direction
-            cross = dx * dY - dy * dX
-
-            sub_perp = min_perp[r0:r1, c0:c1]
-            sub_station = min_station[r0:r1, c0:c1]
-            sub_side = min_side[r0:r1, c0:c1]
-            closer = perp < sub_perp
-            sub_perp[closer] = perp[closer]
-            sub_station[closer] = station[closer]
-            sub_side[closer] = cross[closer]
-
-            feedback.setProgress(int(50 * (i + 1) / n_segs))
+        min_perp, min_station, min_side = nearest_on_segments(
+            segments, stations, aoi_gt, (ny, nx), max_reach, feedback)
 
         # Interpolate bed elevation from the profile table.
         # np.interp clamps to the endpoint values outside the range.
@@ -601,72 +465,6 @@ class ChannelAlgorithm(QgsProcessingAlgorithm):
                 int(excavate.sum()), ny * nx))
 
         return z_new
-
-    # ------------------------------------------------------------------ #
-    # Step 8 — Write output raster                                        #
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _write_output(output_path, z_new, aoi_xoff, aoi_yoff, aoi_gt,
-                      dem_path, nodata, patch_only, feedback):
-
-        if patch_only:
-            feedback.pushInfo('Writing AOI patch raster only...')
-            aoi_nx = z_new.shape[1]
-            aoi_ny = z_new.shape[0]
-            driver = gdal.GetDriverByName('GTiff')
-            out_ds = driver.Create(
-                output_path, aoi_nx, aoi_ny, 1, gdal.GDT_Float32,
-                options=[
-                    'COMPRESS=DEFLATE', 'TILED=YES',
-                    'BLOCKXSIZE=256', 'BLOCKYSIZE=256', 'BIGTIFF=IF_SAFER',
-                ],
-            )
-            if out_ds is None:
-                raise QgsProcessingException(
-                    'Cannot create patch raster: {}'.format(output_path))
-            out_ds.SetGeoTransform(aoi_gt)
-            src_ds = gdal.Open(dem_path, gdal.GA_ReadOnly)
-            if src_ds is not None:
-                out_ds.SetProjection(src_ds.GetProjection())
-                src_ds = None
-            out_band = out_ds.GetRasterBand(1)
-            if nodata is not None:
-                out_band.SetNoDataValue(nodata)
-            out_band.WriteArray(z_new.astype(np.float32))
-            out_band.FlushCache()
-            out_ds = None
-            feedback.pushInfo('Patch raster written successfully.')
-            return
-
-        feedback.pushInfo('Copying base DEM to output (binary copy)...')
-
-        if not os.path.isfile(dem_path):
-            raise QgsProcessingException(
-                'DEM path is not a plain file; cannot do binary copy: {}'
-                .format(dem_path))
-
-        shutil.copy2(dem_path, output_path)
-
-        for ext in ('.ovr', '.aux.xml', '.prj', '.wld'):
-            src_side = dem_path + ext
-            if os.path.isfile(src_side):
-                shutil.copy2(src_side, output_path + ext)
-
-        feedback.pushInfo('Patching AOI window into output...')
-
-        out_ds = gdal.Open(output_path, gdal.GA_Update)
-        if out_ds is None:
-            raise QgsProcessingException(
-                'Cannot open output raster for update: {}'.format(output_path))
-
-        out_band = out_ds.GetRasterBand(1)
-        out_band.WriteArray(z_new.astype(np.float32),
-                            xoff=aoi_xoff, yoff=aoi_yoff)
-        out_band.FlushCache()
-        out_ds = None
-
-        feedback.pushInfo('Modified DEM written successfully.')
 
     def createInstance(self):
         return ChannelAlgorithm()

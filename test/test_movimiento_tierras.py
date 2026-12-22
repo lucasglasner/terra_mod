@@ -5,6 +5,7 @@ Pruebas de los cálculos de TerraMod con terrenos sintéticos.
 Cada caso compara el DEM que entrega la herramienta con una solución
 analítica. Se ejecutan con el Python de QGIS: ver probar.ps1.
 """
+import math
 import os
 import shutil
 import sys
@@ -78,16 +79,17 @@ class Base(unittest.TestCase):
         QgsProject.instance().removeAllMapLayers()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def dem(self, z, px=1.0, nodata=NODATA, nombre='dem'):
+    def dem(self, z, px=1.0, nodata=NODATA, nombre='dem',
+            tipo=gdal.GDT_Float32):
         ruta = os.path.join(self.dir, nombre + '.tif')
         ds = gdal.GetDriverByName('GTiff').Create(
-            ruta, z.shape[1], z.shape[0], 1, gdal.GDT_Float32)
+            ruta, z.shape[1], z.shape[0], 1, tipo)
         srs = osr.SpatialReference()
         srs.ImportFromEPSG(32719)
         ds.SetProjection(srs.ExportToWkt())
         ds.SetGeoTransform((X0, px, 0, Y0, 0, -px))
         ds.GetRasterBand(1).SetNoDataValue(nodata)
-        ds.GetRasterBand(1).WriteArray(z.astype(np.float32))
+        ds.GetRasterBand(1).WriteArray(z)
         ds = None
         return ruta
 
@@ -241,20 +243,18 @@ class CorteRelleno(Base):
 
 class Plataforma(Base):
 
-    def correr(self, t, cota):
+    def correr(self, t, cota, poligono=CUADRADO, px=1.0, relleno=3, corte=2):
         return self.raster(
-            'platform_polygon', INPUT_DEM=self.dem(t),
-            INPUT_POLYGON=self.capa(CUADRADO), PLATFORM_ELEVATION=cota,
-            FILL_SLOPE=3, CUT_SLOPE=2)
+            'platform_polygon', INPUT_DEM=self.dem(t, px=px),
+            INPUT_POLYGON=self.capa(poligono), PLATFORM_ELEVATION=cota,
+            FILL_SLOPE=relleno, CUT_SLOPE=corte)
 
     def test_taludes(self):
-        # d: distancia al último píxel interior, como la mide la herramienta
-        col = np.arange(NX)
-        d = np.maximum(np.maximum(100 - col, col - 139), 0)
-        lejos = np.maximum(np.maximum(100 - col, col - 139), 0)
-        casos = (('relleno en plano', 100.0 + 0 * lejos, 105.0),
-                 ('corte en valle', 100 + 0.3 * lejos, 98.0),
-                 ('relleno en loma', 100 - 0.2 * lejos, 102.0))
+        x = np.arange(NX) + 0.5       # centros de píxel; borde en 100 y 140
+        d = np.maximum(np.maximum(100 - x, x - 140), 0)
+        casos = (('relleno en plano', 100.0 + 0 * d, 105.0),
+                 ('corte en valle', 100 + 0.3 * d, 98.0),
+                 ('relleno en loma', 100 - 0.2 * d, 102.0))
         for nombre, perfil, cota in casos:
             with self.subTest(caso=nombre):
                 z = self.correr(np.repeat(perfil[None, :], NY, axis=0), cota)
@@ -263,6 +263,108 @@ class Plataforma(Base):
                     np.minimum(perfil, cota + d / 2))
                 esperado[d == 0] = cota
                 self.comparar(z[100], esperado)
+
+    def test_volumen_no_depende_del_pixel(self):
+        # Prisma + taludes en los lados + cuartos de cono en las esquinas
+        teorico = 5 * 1600 + 160 * 15 * 5 / 2 + math.pi * 15 ** 2 * 5 / 3
+        for px in (1.0, 0.5):
+            with self.subTest(px=px):
+                n = int(1 / px)
+                t = np.full((NY * n, NX * n), 100.0)
+                volumen = (self.correr(t, 105.0, px=px) - t).sum() * px * px
+                self.assertAlmostEqual(volumen / teorico, 1, delta=0.002)
+
+    def test_talud_vertical(self):
+        # Borde sobre centros de píxel: la distancia al borde es cero
+        borde = 'POLYGON(({}, {}, {}, {}, {}))'.format(
+            punto(100.5, 80.5), punto(140.5, 80.5), punto(140.5, 120.5),
+            punto(100.5, 120.5), punto(100.5, 80.5))
+        z = self.correr(plano(), 105.0, poligono=borde, relleno=0, corte=0)
+        self.assertTrue(np.isin(z, (100.0, 105.0)).all())
+        self.assertAlmostEqual((z == 105).sum() / 1600, 1, delta=0.06)
+
+    def test_poligono_con_hueco(self):
+        hueco = CUADRADO[:-1] + ', ({}, {}, {}, {}, {}))'.format(
+            punto(110, 90), punto(130, 90), punto(130, 110), punto(110, 110),
+            punto(110, 90))
+        z = self.correr(plano(), 102.0, poligono=hueco)
+        self.assertAlmostEqual(z[100, 111], 102 - 1.5 / 3, places=3)
+        self.assertAlmostEqual(z[100, 120], 100, places=3)
+
+
+class LineasMultiparte(Base):
+
+    def linea(self, *partes):
+        return 'MULTILINESTRING({})'.format(', '.join(
+            '({}, {})'.format(punto(a, 100.5), punto(b, 100.5))
+            for a, b in partes))
+
+    def test_partes_separadas_no_modifican_el_hueco(self):
+        z = self.raster(
+            'channel', INPUT_DEM=self.dem(plano()),
+            INPUT_LINE=self.capa(self.linea((50, 100), (200, 250))),
+            BOTTOM_WIDTH=4, CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+            PROFILE_TABLE=[0, 96, 100, 94])
+        self.assertAlmostEqual(z[100, 150], 100, places=3)
+        self.assertAlmostEqual(z[100, 75], 96 - 0.02 * 25.5, places=3)
+        # La distancia continúa en 50 m al empezar la segunda parte
+        self.assertAlmostEqual(z[100, 225], 96 - 0.02 * 75.5, places=3)
+        self.assertTrue(any('separated' in a for a in self.fb.avisos))
+
+    def test_partes_contiguas_equivalen_a_una_linea(self):
+        z = self.canal(plano(), eje=self.linea((50, 120), (120, 250)))
+        self.comparar(z, self.canal(plano()))
+        self.assertEqual(self.fb.avisos, [])
+
+
+class Salida(Base):
+
+    def test_dem_de_enteros_conserva_decimales(self):
+        t = plano()
+        dem = self.dem(t, tipo=gdal.GDT_Int16)
+        k = dict(INPUT_DEM=dem, INPUT_LINE=self.capa(EJE), BOTTOM_WIDTH=4,
+                 CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+                 PROFILE_TABLE=[0, 95.4, 200, 95.4])
+        z = self.raster('channel', **k)
+        self.assertAlmostEqual(z[100, 150], 95.4, places=3)
+        self.raster('channel', salida='parche', PATCH_ONLY=True, **k)
+        unido = self.raster(
+            'burn_modifications', salida='unido', INPUT_DEM=dem,
+            INPUT_PATCHES=[os.path.join(self.dir, 'parche.tif')])
+        self.comparar(unido, z)
+
+    def test_piramides_y_estadisticas(self):
+        for externas in (False, True):
+            with self.subTest(externas=externas):
+                t = por_filas(100 + 0.1 * D_EJE)
+                dem = self.dem(t, nombre='dem%d' % externas)
+                ds = gdal.Open(
+                    dem, gdal.GA_ReadOnly if externas else gdal.GA_Update)
+                ds.BuildOverviews('AVERAGE', [2, 4])
+                ds.GetRasterBand(1).ComputeStatistics(False)
+                ds = None
+                self.assertEqual(os.path.isfile(dem + '.ovr'), externas)
+                k = dict(INPUT_LINE=self.capa(EJE), BOTTOM_WIDTH=12,
+                         CUT_SLOPE_LEFT=2, CUT_SLOPE_RIGHT=2,
+                         PROFILE_TABLE=[0, 90, 200, 90])
+                salida = 's%d' % externas
+                self.raster('channel', INPUT_DEM=dem, salida=salida, **k)
+                self.raster('channel', INPUT_DEM=dem, salida='p' + salida,
+                            PATCH_ONLY=True, **k)
+                self.raster(
+                    'burn_modifications', salida='u' + salida, INPUT_DEM=dem,
+                    INPUT_PATCHES=[os.path.join(self.dir, 'p%s.tif' % salida)])
+                for nombre in (salida, 'u' + salida):
+                    ds = gdal.Open(os.path.join(self.dir, nombre + '.tif'))
+                    banda = ds.GetRasterBand(1)
+                    self.assertNotIn('STATISTICS_MAXIMUM', banda.GetMetadata())
+                    z = banda.ReadAsArray()
+                    self.assertEqual(banda.GetOverviewCount(), 2)
+                    for i, f in enumerate((2, 4)):
+                        media = z.reshape(NY // f, f, NX // f, f).mean((1, 3))
+                        self.comparar(
+                            banda.GetOverview(i).ReadAsArray(), media)
+                    banda = ds = None
 
 
 class Volumenes(Base):

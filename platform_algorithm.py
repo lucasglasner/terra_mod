@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import os
-import shutil
 
 import numpy as np
 
@@ -28,6 +26,8 @@ except ImportError as e:
         'GDAL Python bindings are required for PlatformAlgorithm.') from e
 
 from .aoi import bbox_to_window, grow_aoi, read_window  # noqa: E402
+from .raster_output import write_output  # noqa: E402
+from .segments import build_segments, nearest_on_segments  # noqa: E402
 
 
 class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
@@ -152,7 +152,8 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
             inside = self._rasterize_polygon(
                 geom, aoi_gt, xsize, ysize, dem_meta['crs_wkt'], feedback)
             dist = self._distance_from_polygon_edge(
-                inside, dem_meta['px_w'], dem_meta['px_h'], feedback)
+                geom, dem_aoi, nodata_mask, aoi_gt,
+                platform_elev, fill_slope, cut_slope, feedback)
             return self._apply_platform_formula(
                 dem_aoi, inside, dist, nodata_mask,
                 platform_elev, fill_slope, cut_slope,
@@ -165,7 +166,7 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
 
         dem_meta['ds'] = None   # release file handle
 
-        self._write_output(
+        write_output(
             output_path, z_new, aoi_xoff, aoi_yoff, aoi_gt,
             dem_layer.source(), dem_meta['nodata'], patch_only, feedback)
 
@@ -354,9 +355,13 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
         d = dist[exterior]
         z_terrain_ext = dem_aoi[exterior]
 
+        def rise(slope):
+            # A slope of 0 (H:V) is a vertical wall
+            return d / slope if slope > 0 else np.where(d > 0, np.inf, 0.0)
+
         with np.errstate(divide='ignore', invalid='ignore'):
-            z_fill = platform_elev - d / fill_slope   # fill ramp elevation
-            z_cut = platform_elev + d / cut_slope     # cut  ramp elevation
+            z_fill = platform_elev - rise(fill_slope)   # fill ramp elevation
+            z_cut = platform_elev + rise(cut_slope)     # cut  ramp elevation
 
             # For fill areas: clamp ramp so it never goes below original terrain
             z_after_fill = np.maximum(z_fill, z_terrain_ext)
@@ -376,90 +381,6 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
             z_new[nodata_mask] = nodata
 
         return z_new
-
-    # ------------------------------------------------------------------ #
-    # Step 8 — Write output raster                                       #
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _write_output(output_path, z_new, aoi_xoff, aoi_yoff, aoi_gt,
-                      dem_path, nodata, patch_only, feedback):
-        """
-        Two modes controlled by patch_only:
-
-        patch_only=False (default):
-          1. OS-level binary copy of the full base DEM via shutil.copy2
-             (no decompression / recompression — much faster than CreateCopy).
-          2. Open the copy in GA_Update mode; GDAL rewrites only the blocks
-             that overlap the AOI window.
-
-        patch_only=True:
-          Writes a small GeoTIFF covering the AOI extent only, skipping the
-          full-DEM copy entirely.  Useful for previewing or SPEC patch stacks.
-        """
-        if patch_only:
-            feedback.pushInfo('Writing AOI patch raster only...')
-            aoi_nx = z_new.shape[1]
-            aoi_ny = z_new.shape[0]
-            driver = gdal.GetDriverByName('GTiff')
-            out_ds = driver.Create(
-                output_path, aoi_nx, aoi_ny, 1, gdal.GDT_Float32,
-                options=[
-                    'COMPRESS=DEFLATE',
-                    'TILED=YES',
-                    'BLOCKXSIZE=256',
-                    'BLOCKYSIZE=256',
-                    'BIGTIFF=IF_SAFER',
-                ],
-            )
-            if out_ds is None:
-                raise QgsProcessingException(
-                    'Cannot create patch raster: {}'.format(output_path))
-            out_ds.SetGeoTransform(aoi_gt)
-            # Reuse projection from the source DEM
-            src_ds = gdal.Open(dem_path, gdal.GA_ReadOnly)
-            if src_ds is not None:
-                out_ds.SetProjection(src_ds.GetProjection())
-                src_ds = None
-            out_band = out_ds.GetRasterBand(1)
-            if nodata is not None:
-                out_band.SetNoDataValue(nodata)
-            out_band.WriteArray(z_new.astype(np.float32))
-            out_band.FlushCache()
-            out_ds = None
-            feedback.pushInfo('Patch raster written successfully.')
-            return
-
-        # ── Full DEM mode ──────────────────────────────────────────────── #
-        feedback.pushInfo('Copying base DEM to output (binary copy)...')
-
-        if not os.path.isfile(dem_path):
-            raise QgsProcessingException(
-                'DEM path is not a plain file; cannot do binary copy: {}'
-                .format(dem_path))
-
-        shutil.copy2(dem_path, output_path)
-
-        # Copy sidecar files so the output is self-consistent
-        for ext in ('.ovr', '.aux.xml', '.prj', '.wld'):
-            src_side = dem_path + ext
-            if os.path.isfile(src_side):
-                shutil.copy2(src_side, output_path + ext)
-
-        feedback.pushInfo('Patching AOI window into output...')
-
-        out_ds = gdal.Open(output_path, gdal.GA_Update)
-        if out_ds is None:
-            raise QgsProcessingException(
-                'Cannot open output raster for update: {}'.format(output_path))
-
-        out_band = out_ds.GetRasterBand(1)
-        out_band.WriteArray(z_new.astype(np.float32),
-                            xoff=aoi_xoff, yoff=aoi_yoff)
-        out_band.FlushCache()
-        out_ds = None
-
-        feedback.pushInfo('Modified DEM written successfully.')
 
     # ------------------------------------------------------------------ #
     # Utility: rasterize a QgsGeometry polygon into a numpy mask          #
@@ -502,53 +423,34 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
         return inside
 
     # ------------------------------------------------------------------ #
-    # Utility: Euclidean distance to the nearest polygon edge pixel       #
+    # Utility: distance to the polygon edge                               #
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def _distance_from_polygon_edge(inside, px_w, px_h, feedback):
+    def _distance_from_polygon_edge(geom, dem_aoi, nodata_mask, aoi_gt,
+                                    platform_elev, fill_slope, cut_slope,
+                                    feedback):
         """
-        Returns an array (same shape as `inside`) with the Euclidean distance
-        in map units from every pixel to the nearest polygon-edge pixel.
-
-        Uses scipy.ndimage.distance_transform_edt when available (fast,
-        anisotropy-aware).  Falls back to a chunked numpy scan otherwise.
+        Returns the distance in map units from every pixel centre to the
+        polygon boundary itself (not to its rasterized version, which would
+        shift the slopes by up to one pixel).  Pixels that no slope can reach
+        are left at an infinite distance.
         """
-        try:
-            from scipy.ndimage import distance_transform_edt
-            # sampling=(row_size, col_size) converts pixels → map units
-            dist = distance_transform_edt(
-                inside == 0, sampling=(px_h, px_w))
-            return dist.astype(np.float64)
-        except ImportError:
-            feedback.pushInfo(
-                'scipy not available; using numpy distance approximation.')
+        valid = dem_aoi[~nodata_mask]
+        if valid.size == 0:
+            return np.full(dem_aoi.shape, np.inf)
+        max_reach = max(
+            (platform_elev - float(valid.min())) * fill_slope,
+            (float(valid.max()) - platform_elev) * cut_slope,
+            0.0) * 1.10 + max(aoi_gt[1], abs(aoi_gt[5]))
 
-        # ── Numpy fallback ─────────────────────────────────────────────── #
-        # Edge pixels: inside == 1 with at least one outside neighbour
-        ny, nx = inside.shape
-        padded = np.pad(inside, 1, mode='constant', constant_values=0)
-        neighbor_sum = (
-            padded[:-2, 1:-1] + padded[2:, 1:-1] +
-            padded[1:-1, :-2] + padded[1:-1, 2:]
-        )
-        edge = (inside == 1) & (neighbor_sum < 4)
-        edge_rows, edge_cols = np.where(edge)
-
-        if edge_rows.size == 0:
-            return np.zeros(inside.shape, dtype=np.float64)
-
-        ext_rows, ext_cols = np.where(inside == 0)
-        dist = np.zeros(inside.shape, dtype=np.float64)
-
-        chunk = 4096
-        for start in range(0, ext_rows.size, chunk):
-            er = ext_rows[start:start + chunk]
-            ec = ext_cols[start:start + chunk]
-            dr = (er[:, None] - edge_rows[None, :]).astype(np.float64) * px_h
-            dc = (ec[:, None] - edge_cols[None, :]).astype(np.float64) * px_w
-            dist[er, ec] = np.sqrt(dr ** 2 + dc ** 2).min(axis=1)
-
+        polygons = geom.asMultiPolygon() if geom.isMultipart() \
+            else [geom.asPolygon()]
+        rings = [[(pt.x(), pt.y()) for pt in ring]
+                 for polygon in polygons for ring in polygon]
+        segments, stations = build_segments(rings)
+        dist, _, _ = nearest_on_segments(
+            segments, stations, aoi_gt, dem_aoi.shape, max_reach, feedback)
         return dist
 
     def createInstance(self):

@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 
 import math
-import os
-import shutil
 
 import numpy as np
 
@@ -24,6 +22,8 @@ except ImportError as e:
     raise ImportError(
         'GDAL Python bindings are required for BurnModificationsAlgorithm.'
     ) from e
+
+from .raster_output import copy_dem, refresh_derived  # noqa: E402
 
 
 class BurnModificationsAlgorithm(QgsProcessingAlgorithm):
@@ -171,20 +171,7 @@ class BurnModificationsAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(
             self.tr('Base DEM: {}×{} px').format(base_nx, base_ny))
 
-        # ── Binary copy of base DEM to output ────────────────────────── #
-        if not os.path.isfile(dem_path):
-            raise QgsProcessingException(
-                self.tr(
-                    'Base DEM path is not a plain file; '
-                    'cannot perform binary copy: {}').format(dem_path))
-
-        feedback.pushInfo(self.tr('Copying base DEM to output...'))
-        shutil.copy2(dem_path, output_path)
-
-        for ext in ('.ovr', '.aux.xml', '.prj', '.wld'):
-            src_side = dem_path + ext
-            if os.path.isfile(src_side):
-                shutil.copy2(src_side, output_path + ext)
+        copy_dem(dem_path, output_path, feedback)
 
         # ── Open output for update ────────────────────────────────────── #
         out_ds = gdal.Open(output_path, gdal.GA_Update)
@@ -202,6 +189,7 @@ class BurnModificationsAlgorithm(QgsProcessingAlgorithm):
         n_burned = 0
         n_skipped = 0
         total_pixels = 0
+        windows = []
 
         # ── Burn each patch ───────────────────────────────────────────── #
         for idx, patch_layer in enumerate(patch_layers):
@@ -348,6 +336,7 @@ class BurnModificationsAlgorithm(QgsProcessingAlgorithm):
 
             # ── Write back ────────────────────────────────────────────── #
             out_band.WriteArray(out_window, xoff=base_col0, yoff=base_row0)
+            windows.append((base_col0, base_row0, read_nx, read_ny))
 
             total_pixels += n_valid
             n_burned += 1
@@ -359,7 +348,9 @@ class BurnModificationsAlgorithm(QgsProcessingAlgorithm):
             feedback.setProgress(int((idx + 1) / n_patches * 100))
 
         out_band.FlushCache()
+        out_band = None
         out_ds = None
+        refresh_derived(output_path, windows)
         base_ds = None   # release original DEM
 
         feedback.pushInfo(

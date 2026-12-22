@@ -41,12 +41,15 @@ Tools
       Grades the terrain inside a polygon to a flat elevation, representing
       a cut/fill platform or pad.
 
-  - Platform (Point)
-      Convenience wrapper around Platform (Polygon): buffers a point layer by
-      a user-specified distance (with configurable end cap and join style) and
-      then runs the full platform creation on the resulting polygon.
+  - Cut/Fill Along Line
+      Grades the terrain along a line to a design elevation profile, cutting
+      where the terrain is above it and filling where it is below.
 
-Misc
+  - Cut/Fill Volumes
+      Compares an original and a modified DEM and returns polygons of cut and
+      fill with their area, elevations and volume.
+
+General
   - Burn Modifications
       Composites a set of patch rasters produced by the Tools algorithms
       onto the base DEM and writes a single output raster, materialising
@@ -61,6 +64,20 @@ Misc
       Loads all supported raster and vector files from a selected bundled
       dataset (Coarse or Detailed) into the current QGIS project for quick
       testing and demonstration.
+
+  - Terrain Visualization
+      Adds styled copies of a DEM layer (color, hillshade and contours)
+      without writing new files.
+
+
+Notes on results
+----------------
+- Slopes are extended until they meet the terrain.  A warning is shown when
+  they reach the edge of the DEM, because volumes are incomplete there.
+- Cross-sections also wrap around both ends of a line.
+- Only the first feature of a line layer is used.  Gaps between separated
+  parts are not modified and do not count as distance along the line.
+- Integer DEMs produce a Float32 output, so design decimals are kept.
 
 
 Design Philosophy
@@ -93,7 +110,10 @@ Installation
 Development
 -----------
 Run the test suite:
-  make test
+  .\probar.ps1        (Windows, uses the Python bundled with QGIS)
+
+Install the working copy into QGIS, keeping a backup of the previous one:
+  .\instalar.ps1
 
 Recompile UI and resource files after changes:
   make
