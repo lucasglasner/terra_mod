@@ -26,6 +26,8 @@ except ImportError as e:
     raise ImportError(
         'GDAL Python bindings are required for ChannelSlopeAlgorithm.') from e
 
+from .aoi import bbox_to_window, grow_aoi, read_window  # noqa: E402
+
 
 class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
     """
@@ -191,26 +193,25 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         feedback.pushInfo(
             self.tr('Channel line length: {:.2f} m').format(total_length))
 
-        # ── Step 6: estimate AOI buffer and window ───────────────────── #
-        aoi_xoff, aoi_yoff, aoi_xsize, aoi_ysize, aoi_gt = \
-            self._compute_aoi_window(
-                vertices, stations, dem_meta,
-                start_elev, longitudinal_slope,
-                bottom_width, cut_slope_left, cut_slope_right, feedback)
-
-        # ── Step 7: read DEM AOI window ──────────────────────────────── #
-        dem_aoi, nodata_mask = self._read_dem_window(
-            dem_meta, aoi_xoff, aoi_yoff, aoi_xsize, aoi_ysize, feedback)
-
-        dem_meta['ds'] = None   # release file handle
+        # ── Step 6: estimate initial AOI buffer ──────────────────────── #
+        bbox, buffer_m = self._estimate_buffer(
+            vertices, stations, dem_meta,
+            start_elev, longitudinal_slope,
+            bottom_width, cut_slope_left, cut_slope_right, feedback)
 
         # ── Step 8: compute channel surface and apply excavation ─────── #
-        z_new = self._apply_channel(
-            dem_aoi, nodata_mask, aoi_gt,
-            segments, stations,
-            start_elev, longitudinal_slope,
-            bottom_width, cut_slope_left, cut_slope_right,
-            dem_meta['nodata'], feedback)
+        def compute(dem_aoi, nodata_mask, aoi_gt):
+            return self._apply_channel(
+                dem_aoi, nodata_mask, aoi_gt,
+                segments, stations,
+                start_elev, longitudinal_slope,
+                bottom_width, cut_slope_left, cut_slope_right,
+                dem_meta['nodata'], feedback)
+
+        z_new, aoi_xoff, aoi_yoff, aoi_gt = grow_aoi(
+            dem_meta, bbox, buffer_m, compute, feedback)
+
+        dem_meta['ds'] = None   # release file handle
 
         # ── Step 9: write output ─────────────────────────────────────── #
         self._write_output(
@@ -386,22 +387,20 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         return segments, stations
 
     # ------------------------------------------------------------------ #
-    # Step 6 — Compute AOI window                                         #
+    # Step 6 — Estimate the initial AOI buffer                           #
     # ------------------------------------------------------------------ #
 
-    def _compute_aoi_window(self, vertices, stations, dem_meta,
-                            start_elev, longitudinal_slope,
-                            bottom_width, cut_slope_left, cut_slope_right,
-                            feedback):
+    def _estimate_buffer(self, vertices, stations, dem_meta,
+                         start_elev, longitudinal_slope,
+                         bottom_width, cut_slope_left, cut_slope_right,
+                         feedback):
         """
-        Estimates the maximum horizontal reach of the channel cross-section,
-        expands the line bounding box by that buffer, snaps to pixel grid,
-        and clamps to the DEM extent.  Uses the larger of the two cut slopes
-        for the buffer so both sides are fully covered.
+        Estimates the horizontal reach of the channel cross-section from the
+        terrain around the line.  It is only a starting point: grow_aoi()
+        enlarges the window when the slopes need more room.
+        Returns (line bounding box, buffer_m).
         """
         gt = dem_meta['gt']
-        band = dem_meta['band']
-        nodata = dem_meta['nodata']
 
         # Bounding box of the line
         xs = [v[0] for v in vertices]
@@ -410,7 +409,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         line_ymin, line_ymax = min(ys), max(ys)
 
         # Quick DEM read over line bbox to estimate max channel depth
-        xoff, yoff, xsize, ysize = self._bbox_to_window(
+        xoff, yoff, xsize, ysize = bbox_to_window(
             line_xmin, line_ymin, line_xmax, line_ymax,
             gt, dem_meta['nx'], dem_meta['ny'])
 
@@ -418,16 +417,15 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException(
                 self.tr('Channel line is outside the DEM extent.'))
 
-        preview = band.ReadAsArray(
-            xoff, yoff, xsize, ysize).astype(np.float64)
-        valid = (preview != nodata) if nodata is not None \
-            else np.ones(preview.shape, dtype=bool)
+        preview, preview_mask = read_window(
+            dem_meta, xoff, yoff, xsize, ysize)
+        valid = ~preview_mask
 
         if not valid.any():
             raise QgsProcessingException(
                 self.tr('No valid DEM pixels within channel line bounding box.'))
 
-        terrain_min = float(preview[valid].min())
+        terrain_max = float(preview[valid].max())
         total_length = stations[-1]
 
         # Deepest channel bed elevation along the whole line
@@ -435,7 +433,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         min_bed = min(start_elev, bed_elev_end)
 
         # Worst-case depth (positive = excavation needed)
-        max_depth = max(0.0, min_bed - terrain_min)
+        max_depth = max(0.0, terrain_max - min_bed)
 
         # Horizontal reach = half bottom width + side slope horizontal run.
         # Use the larger of the two cut slopes so both sides are covered.
@@ -446,40 +444,7 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
 
         del preview
 
-        xoff, yoff, xsize, ysize = self._bbox_to_window(
-            line_xmin - buffer_m, line_ymin - buffer_m,
-            line_xmax + buffer_m, line_ymax + buffer_m,
-            gt, dem_meta['nx'], dem_meta['ny'])
-
-        if xsize == 0 or ysize == 0:
-            raise QgsProcessingException(
-                self.tr('AOI window has zero size after clamping to DEM.'))
-
-        feedback.pushInfo(
-            self.tr('AOI window: offset=({},{}) size={}×{}, buffer={:.2f} m'
-                    ).format(xoff, yoff, xsize, ysize, buffer_m))
-
-        aoi_xmin = dem_meta['xmin'] + xoff * dem_meta['px_w']
-        aoi_ymax = dem_meta['ymax'] - yoff * dem_meta['px_h']
-        aoi_gt = (aoi_xmin, dem_meta['px_w'], 0.0,
-                  aoi_ymax, 0.0, -dem_meta['px_h'])
-
-        return xoff, yoff, xsize, ysize, aoi_gt
-
-    # ------------------------------------------------------------------ #
-    # Step 7 — Windowed DEM read                                          #
-    # ------------------------------------------------------------------ #
-
-    def _read_dem_window(self, dem_meta, xoff, yoff, xsize, ysize, feedback):
-        feedback.pushInfo(self.tr('Reading AOI DEM window...'))
-        dem_aoi = dem_meta['band'].ReadAsArray(
-            xoff, yoff, xsize, ysize).astype(np.float64)
-
-        nodata = dem_meta['nodata']
-        nodata_mask = (dem_aoi == nodata) if nodata is not None \
-            else np.zeros(dem_aoi.shape, dtype=bool)
-
-        return dem_aoi, nodata_mask
+        return (line_xmin, line_ymin, line_xmax, line_ymax), buffer_m
 
     # ------------------------------------------------------------------ #
     # Step 8 — Compute channel surface and apply excavation (vectorized)  #
@@ -716,33 +681,6 @@ class ChannelSlopeAlgorithm(QgsProcessingAlgorithm):
         out_ds = None
 
         feedback.pushInfo('Modified DEM written successfully.')
-
-    # ------------------------------------------------------------------ #
-    # Utility: geographic bbox → snapped pixel window (same as platform)  #
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _bbox_to_window(xmin, ymin, xmax, ymax, gt, dem_nx, dem_ny):
-        dem_xmin = gt[0]
-        dem_ymax = gt[3]
-        px_w = gt[1]
-        px_h = abs(gt[5])
-
-        col0 = int(math.floor((xmin - dem_xmin) / px_w))
-        col1 = int(math.ceil((xmax - dem_xmin) / px_w))
-        row0 = int(math.floor((dem_ymax - ymax) / px_h))
-        row1 = int(math.ceil((dem_ymax - ymin) / px_h))
-
-        col0 = max(col0, 0)
-        row0 = max(row0, 0)
-        col1 = min(col1, dem_nx)
-        row1 = min(row1, dem_ny)
-
-        xsize = col1 - col0
-        ysize = row1 - row0
-        if xsize <= 0 or ysize <= 0:
-            return 0, 0, 0, 0
-        return col0, row0, xsize, ysize
 
     def createInstance(self):
         return ChannelSlopeAlgorithm()

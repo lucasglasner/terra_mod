@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import math
 import os
 import shutil
 
@@ -27,6 +26,8 @@ try:
 except ImportError as e:
     raise ImportError(
         'GDAL Python bindings are required for PlatformAlgorithm.') from e
+
+from .aoi import bbox_to_window, grow_aoi, read_window  # noqa: E402
 
 
 class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
@@ -146,27 +147,23 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
             dem_meta, poly_bbox, platform_elev, fill_slope, cut_slope,
             feedback)
 
-        aoi_xoff, aoi_yoff, aoi_xsize, aoi_ysize, aoi_gt = \
-            self._compute_aoi_window(
-                poly_bbox, buffer_m, dem_meta, feedback)
+        def compute(dem_aoi, nodata_mask, aoi_gt):
+            ysize, xsize = dem_aoi.shape
+            inside = self._rasterize_polygon(
+                geom, aoi_gt, xsize, ysize, dem_meta['crs_wkt'], feedback)
+            dist = self._distance_from_polygon_edge(
+                inside, dem_meta['px_w'], dem_meta['px_h'], feedback)
+            return self._apply_platform_formula(
+                dem_aoi, inside, dist, nodata_mask,
+                platform_elev, fill_slope, cut_slope,
+                dem_meta['nodata'], feedback)
 
-        dem_aoi, nodata_mask = self._read_dem_window(
-            dem_meta, aoi_xoff, aoi_yoff, aoi_xsize, aoi_ysize, feedback)
+        bbox = (poly_bbox.xMinimum(), poly_bbox.yMinimum(),
+                poly_bbox.xMaximum(), poly_bbox.yMaximum())
+        z_new, aoi_xoff, aoi_yoff, aoi_gt = grow_aoi(
+            dem_meta, bbox, buffer_m, compute, feedback)
 
-        # DEM is no longer needed after the windowed read
-        dem_meta['ds'] = None
-
-        inside = self._rasterize_polygon(
-            geom, aoi_gt, aoi_xsize, aoi_ysize,
-            dem_meta['crs_wkt'], feedback)
-
-        dist = self._distance_from_polygon_edge(
-            inside, dem_meta['px_w'], dem_meta['px_h'], feedback)
-
-        z_new = self._apply_platform_formula(
-            dem_aoi, inside, dist, nodata_mask,
-            platform_elev, fill_slope, cut_slope,
-            dem_meta['nodata'], feedback)
+        dem_meta['ds'] = None   # release file handle
 
         self._write_output(
             output_path, z_new, aoi_xoff, aoi_yoff, aoi_gt,
@@ -284,13 +281,12 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
                                fill_slope, cut_slope, feedback):
         """
         Does a first-pass read of DEM pixels within the polygon bounding box
-        to determine terrain min/max, then calculates the maximum horizontal
+        to determine terrain min/max, then estimates the horizontal
         distance that fill and cut slopes can reach.  Returns buffer_m.
         """
-        gt, band = dem_meta['gt'], dem_meta['band']
-        nodata = dem_meta['nodata']
+        gt = dem_meta['gt']
 
-        xoff, yoff, xsize, ysize = self._bbox_to_window(
+        xoff, yoff, xsize, ysize = bbox_to_window(
             poly_bbox.xMinimum(), poly_bbox.yMinimum(),
             poly_bbox.xMaximum(), poly_bbox.yMaximum(),
             gt, dem_meta['nx'], dem_meta['ny'])
@@ -299,9 +295,9 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException(
                 self.tr('Polygon is outside the DEM extent.'))
 
-        preview = band.ReadAsArray(xoff, yoff, xsize, ysize).astype(np.float64)
-        valid = (preview != nodata) if nodata is not None \
-            else np.ones(preview.shape, dtype=bool)
+        preview, preview_mask = read_window(
+            dem_meta, xoff, yoff, xsize, ysize)
+        valid = ~preview_mask
 
         if not valid.any():
             raise QgsProcessingException(
@@ -320,60 +316,6 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
                     ).format(terrain_min, terrain_max, buffer_m))
 
         return buffer_m
-
-    # ------------------------------------------------------------------ #
-    # Step 5 — Compute the final AOI pixel window                         #
-    # ------------------------------------------------------------------ #
-
-    def _compute_aoi_window(self, poly_bbox, buffer_m, dem_meta, feedback):
-        """
-        Expands the polygon bounding box by buffer_m, snaps to the DEM pixel
-        grid, and clamps to the DEM extent.
-        Returns (xoff, yoff, xsize, ysize, aoi_geotransform).
-        """
-        gt = dem_meta['gt']
-
-        xoff, yoff, xsize, ysize = self._bbox_to_window(
-            poly_bbox.xMinimum() - buffer_m,
-            poly_bbox.yMinimum() - buffer_m,
-            poly_bbox.xMaximum() + buffer_m,
-            poly_bbox.yMaximum() + buffer_m,
-            gt, dem_meta['nx'], dem_meta['ny'])
-
-        if xsize == 0 or ysize == 0:
-            raise QgsProcessingException(
-                self.tr('AOI window has zero size after clamping to DEM.'))
-
-        feedback.pushInfo(
-            self.tr('AOI window: offset=({},{}) size={}×{}').format(
-                xoff, yoff, xsize, ysize))
-
-        # Geotransform for the AOI sub-raster
-        aoi_xmin = dem_meta['xmin'] + xoff * dem_meta['px_w']
-        aoi_ymax = dem_meta['ymax'] - yoff * dem_meta['px_h']
-        aoi_gt = (aoi_xmin, dem_meta['px_w'], 0.0,
-                  aoi_ymax, 0.0, -dem_meta['px_h'])
-
-        return xoff, yoff, xsize, ysize, aoi_gt
-
-    # ------------------------------------------------------------------ #
-    # Step 6 — Windowed DEM read                                          #
-    # ------------------------------------------------------------------ #
-
-    def _read_dem_window(self, dem_meta, xoff, yoff, xsize, ysize, feedback):
-        """
-        Reads the AOI pixel window from the DEM band.
-        Returns (dem_aoi as float64, nodata_mask as bool array).
-        """
-        feedback.pushInfo(self.tr('Reading AOI DEM window...'))
-        dem_aoi = dem_meta['band'].ReadAsArray(
-            xoff, yoff, xsize, ysize).astype(np.float64)
-
-        nodata = dem_meta['nodata']
-        nodata_mask = (dem_aoi == nodata) if nodata is not None \
-            else np.zeros(dem_aoi.shape, dtype=bool)
-
-        return dem_aoi, nodata_mask
 
     # ------------------------------------------------------------------ #
     # Step 7 — Apply platform elevation and slope formula                 #
@@ -518,39 +460,6 @@ class PlatformPolygonAlgorithm(QgsProcessingAlgorithm):
         out_ds = None
 
         feedback.pushInfo('Modified DEM written successfully.')
-
-    # ------------------------------------------------------------------ #
-    # Utility: geographic bbox → snapped pixel window                     #
-    # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _bbox_to_window(xmin, ymin, xmax, ymax, gt, dem_nx, dem_ny):
-        """
-        Converts a geographic bounding box to a pixel window
-        (xoff, yoff, xsize, ysize) aligned to the DEM pixel grid and
-        clamped to the DEM extent.  Returns (0, 0, 0, 0) when entirely
-        outside.
-        """
-        dem_xmin = gt[0]
-        dem_ymax = gt[3]
-        px_w = gt[1]
-        px_h = abs(gt[5])
-
-        col0 = int(math.floor((xmin - dem_xmin) / px_w))
-        col1 = int(math.ceil((xmax - dem_xmin) / px_w))
-        row0 = int(math.floor((dem_ymax - ymax) / px_h))
-        row1 = int(math.ceil((dem_ymax - ymin) / px_h))
-
-        col0 = max(col0, 0)
-        row0 = max(row0, 0)
-        col1 = min(col1, dem_nx)
-        row1 = min(row1, dem_ny)
-
-        xsize = col1 - col0
-        ysize = row1 - row0
-        if xsize <= 0 or ysize <= 0:
-            return 0, 0, 0, 0
-        return col0, row0, xsize, ysize
 
     # ------------------------------------------------------------------ #
     # Utility: rasterize a QgsGeometry polygon into a numpy mask          #
